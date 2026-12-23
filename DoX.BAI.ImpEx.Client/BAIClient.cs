@@ -1202,9 +1202,10 @@ namespace DoX.BAI.ImpEx.Client
 
             // --- Alle importierten Datenkategorien durchgehen
             var imported = ImportDataEntries(data, argOverwriteFile);
+            var allImported = data.Count > 0 && imported.Count() == data.Count;
 
             // --- Wurden alle importierten Datensätze erfolgreich übernommen?
-            if (data.Count > 0 && imported.Count() == data.Count)
+            if (allImported)
             {
                 try
                 {
@@ -1231,8 +1232,11 @@ namespace DoX.BAI.ImpEx.Client
             if (furtherDataAvailable.GetValueOrDefault(false))
             {
                 WriteLogEntry(MethodBase.GetCurrentMethod(), "BAI-Server hat weitere Daten", EventLogEntryType.Information);
-                if (_Status.HasFlag(ClientStatus.Running))
-                    ImportInternal(argOverwriteFile);
+
+                // --- Nur nach erfolgreicher Übernahme sofort weitermachen (Schleife in Import()).
+                //     Sonst liefert der Server dieselben Daten erneut; der nächste Versuch erfolgt über den Poll-Timer.
+                if (allImported && _Status.HasFlag(ClientStatus.Running))
+                    ImportRequested = true;
             }
         }
 
@@ -1389,11 +1393,30 @@ namespace DoX.BAI.ImpEx.Client
 
         }
 
+        /// <summary>Liefert den Grund, warum ein Eintrag nicht gespeichert werden kann, sonst null.</summary>
+        private string GetNotStorableReason(DataEntry import)
+        {
+            var cfgEntry = _ServerSideConfig.ConfigEntries.FirstOrDefault(c => string.Equals(c.Ident.Category, import.Category, StringComparison.InvariantCultureIgnoreCase) && string.Equals(c.Ident.Location, import.Location, StringComparison.InvariantCultureIgnoreCase));
+
+            if (cfgEntry == null || !cfgEntry.Enabled)
+                return import.Category + ": Datenkategorie ist nicht aktiv oder nicht vorhanden";
+            if (cfgEntry.Ident.DataFormat != DataFormat.Xml)
+                return import.Category + ": Datenformat " + cfgEntry.Ident.DataFormat + " wird nicht in der Datenbank gespeichert";
+            return null;
+        }
+
         private IEnumerable<string> ImportDataEntries(IEnumerable<DataEntry> data, bool argOverwriteFile = false)
         {
             var imported = new List<string>();
 
-
+            // --- Vorabprüfung: Quittiert wird immer die ganze Lieferung. Ist ein Eintrag nicht speicherbar,
+            //     wird nichts übertragen und nichts quittiert (kein Datenverlust, keine Duplikate durch Wiederholung).
+            var notStorable = data.Select(GetNotStorableReason).Where(reason => reason != null).ToList();
+            if (notStorable.Count > 0)
+            {
+                WriteLogEntry(MethodBase.GetCurrentMethod(), "Lieferung wird NICHT übernommen und NICHT quittiert:\r\n" + String.Join("\r\n", notStorable), EventLogEntryType.Error);
+                return imported;
+            }
 
             foreach (var import in data)
             {
@@ -1421,31 +1444,17 @@ namespace DoX.BAI.ImpEx.Client
                         var jsonObject = JObject.Parse(jsonData);
                         jsonObject = RemoveAtPrefixes(jsonObject);
                         jsonData = jsonObject.ToString();
-                        PostJsonAsync(_ClientSideConfig.IntegrationClientUrl, jsonData).Wait();
+                        var response = PostJsonAsync(_ClientSideConfig.IntegrationClientUrl, jsonData, import.Category).Result;
 
-                       
-                        
-                    }
-                    else if (format == DataFormat.RawData)
-                    {
-                        // Base64-string in lesbaren Text konvertieren
-                        var base64String = import.Data;
-                        var bytes = Convert.FromBase64String(base64String);
-                        var decodedData = Encoding.UTF8.GetString(bytes);
-                        Console.WriteLine(decodedData);
+                        // --- HTTP 200 allein genügt nicht: Die Middleware muss das Speichern in der DB bestätigen
+                        var body = response.Content.ReadAsStringAsync().Result;
+                        if (body == null || !body.Contains("Data stored"))
+                            throw new InvalidOperationException("Speicherung in der Datenbank wurde von der Middleware nicht bestätigt: " + import.Category);
                     }
                     else
                     {
-                        // Ausgabe für 'normale' Textdaten
-                        if (import.Data.Contains("%0x"))
-                        {
-                            var formattedData = ReplaceStringDelimiterWithAsciiDelimiter(import.Data);
-                            Console.WriteLine(formattedData);
-                        }
-                        else
-                        {
-                            Console.WriteLine(import.Data); 
-                        }
+                        // --- Andere Formate werden nicht gespeichert und dürfen daher nie als übernommen gelten
+                        throw new NotSupportedException("Datenformat wird nicht in der Datenbank gespeichert: " + format);
                     }
 
                     imported.Add(import.Category);
